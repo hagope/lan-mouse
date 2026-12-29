@@ -1,7 +1,14 @@
-use crate::client::ClientManager;
 use crate::config::local_commit;
+use crate::{
+    client::ClientManager,
+    clipboard::{Clipboard, Peers, Role},
+    crypto,
+};
 use lan_mouse_ipc::{ClientHandle, DEFAULT_PORT};
-use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
+use lan_mouse_proto::{
+    MAX_EVENT_SIZE, ProtoEvent,
+    clipboard::{MAX_DATAGRAM, TAG},
+};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
     cell::RefCell,
@@ -96,10 +103,22 @@ async fn connect_any(
 /// sides. Each has its own connection, as replies are attributed to the client
 /// that owns the connection they arrive on.
 type ConnectionKey = (ClientHandle, SocketAddr);
-type Connections = HashMap<ConnectionKey, Arc<dyn Conn + Send + Sync>>;
+type Connections = HashMap<ConnectionKey, Peer>;
+
+#[derive(Clone)]
+struct Peer {
+    conn: Arc<dyn Conn + Send + Sync>,
+    clipboard: Clipboard,
+}
+
+#[derive(Clone)]
+struct Identity {
+    cert: Certificate,
+    clipboard_peers: Peers,
+}
 
 pub(crate) struct LanMouseConnection {
-    cert: Certificate,
+    identity: Identity,
     client_manager: ClientManager,
     conns: Rc<Mutex<Connections>>,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
@@ -109,10 +128,17 @@ pub(crate) struct LanMouseConnection {
 }
 
 impl LanMouseConnection {
-    pub(crate) fn new(cert: Certificate, client_manager: ClientManager) -> Self {
+    pub(crate) fn new(
+        cert: Certificate,
+        client_manager: ClientManager,
+        clipboard_peers: Peers,
+    ) -> Self {
         let (recv_tx, recv_rx) = channel();
         Self {
-            cert,
+            identity: Identity {
+                cert,
+                clipboard_peers,
+            },
             client_manager,
             conns: Default::default(),
             connecting: Default::default(),
@@ -138,11 +164,12 @@ impl LanMouseConnection {
                 let conns = self.conns.lock().await;
                 conns.get(&(handle, addr)).cloned()
             };
-            if let Some(conn) = conn {
+            if let Some(peer) = conn {
                 if !self.client_manager.alive(handle) {
                     return Err(LanMouseConnectionError::TargetEmulationDisabled);
                 }
-                match conn.send(buf).await {
+                peer.clipboard.event(event);
+                match peer.conn.send(buf).await {
                     Ok(_) => {}
                     Err(e) => {
                         log::warn!("client {handle} failed to send: {e}");
@@ -161,7 +188,7 @@ impl LanMouseConnection {
             // connect in the background
             spawn_local(connect_to_handle(
                 self.client_manager.clone(),
-                self.cert.clone(),
+                self.identity.clone(),
                 handle,
                 self.conns.clone(),
                 self.connecting.clone(),
@@ -175,7 +202,7 @@ impl LanMouseConnection {
 
 async fn connect_to_handle(
     client_manager: ClientManager,
-    cert: Certificate,
+    identity: Identity,
     handle: ClientHandle,
     conns: Rc<Mutex<Connections>>,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
@@ -191,7 +218,7 @@ async fn connect_to_handle(
             .map(|a| SocketAddr::new(a, port))
             .collect::<Vec<_>>();
         log::info!("client ({handle}) connecting ... (ips: {addrs:?})");
-        let res = connect_any(&addrs, cert).await;
+        let res = connect_any(&addrs, identity.cert).await;
         let (conn, addr) = match res {
             Ok(c) => c,
             Err(e) => {
@@ -201,7 +228,23 @@ async fn connect_to_handle(
         };
         log::info!("client ({handle}) connected @ {addr}");
         client_manager.set_active_addr(handle, Some(addr));
-        conns.lock().await.insert((handle, addr), conn.clone());
+        // Outgoing input connections do not verify a server name. Pin the
+        // actual DTLS leaf certificate before allowing any clipboard access.
+        let dtls = conn.as_any().downcast_ref::<DTLSConn>().expect("dtls conn");
+        let clipboard = match dtls.connection_state().await.peer_certificates.first() {
+            Some(leaf) => Clipboard::new(
+                conn.clone(),
+                identity.clipboard_peers,
+                crypto::generate_fingerprint(leaf),
+                Role::Controller,
+            ),
+            None => Clipboard::default(),
+        };
+        let peer = Peer {
+            conn: conn.clone(),
+            clipboard,
+        };
+        conns.lock().await.insert((handle, addr), peer.clone());
         connecting.lock().await.remove(&handle);
 
         // Do not initiate Hello from the connect side: v0.11.0 listeners break
@@ -222,7 +265,7 @@ async fn connect_to_handle(
             client_manager,
             handle,
             addr,
-            conn,
+            peer,
             conns,
             tx,
             ping_response.clone(),
@@ -274,23 +317,33 @@ async fn ping_pong(
 /// reused, or the missing bytes are taken from the previous datagram.
 pub(crate) async fn recv_datagram(
     conn: &(dyn Conn + Send + Sync),
+    clipboard: &Clipboard,
 ) -> Result<[u8; MAX_EVENT_SIZE], webrtc_util::Error> {
-    let mut buf = [0u8; MAX_EVENT_SIZE];
-    conn.recv(&mut buf).await?;
-    Ok(buf)
+    let mut buf = [0u8; MAX_DATAGRAM];
+    loop {
+        let len = conn.recv(&mut buf).await?;
+        if len > 0 && buf[0] == TAG {
+            clipboard.datagram(&buf[..len]);
+        } else if len > 0 && len <= MAX_EVENT_SIZE {
+            let mut event = [0; MAX_EVENT_SIZE];
+            event[..len].copy_from_slice(&buf[..len]);
+            return Ok(event);
+        }
+    }
 }
 
 async fn receive_loop(
     client_manager: ClientManager,
     handle: ClientHandle,
     addr: SocketAddr,
-    conn: Arc<dyn Conn + Send + Sync>,
+    peer: Peer,
     conns: Rc<Mutex<Connections>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<ConnectionKey>>>,
 ) {
     let mut sent_hello = false;
-    while let Ok(buf) = recv_datagram(&*conn).await {
+    let conn = peer.conn;
+    while let Ok(buf) = recv_datagram(&*conn, &peer.clipboard).await {
         match buf.try_into() {
             Ok(event) => {
                 log::trace!("{addr} <==<==<== {event}");
@@ -384,10 +437,14 @@ mod tests {
             .and_then(|s| s.local_addr())
             .unwrap()
             .port();
-        let listener =
-            LanMouseListener::new(port, certificate(), Arc::new(RwLock::new(authorized)))
-                .await
-                .unwrap();
+        let listener = LanMouseListener::new(
+            port,
+            certificate(),
+            Arc::new(RwLock::new(authorized)),
+            Peers::default(),
+        )
+        .await
+        .unwrap();
         spawn_local(run_device(listener));
         port
     }
@@ -442,7 +499,12 @@ mod tests {
                 sender.send(datagram).await.unwrap();
                 let mut expected = [0; MAX_EVENT_SIZE];
                 expected[..datagram.len()].copy_from_slice(datagram);
-                assert_eq!(recv_datagram(&receiver).await.unwrap(), expected);
+                assert_eq!(
+                    recv_datagram(&receiver, &Clipboard::default())
+                        .await
+                        .unwrap(),
+                    expected
+                );
             }
         })
         .await;
@@ -456,7 +518,7 @@ mod tests {
             let clients = ClientManager::default();
             let left = add_client(&clients, port);
             let right = add_client(&clients, port);
-            let mut connection = LanMouseConnection::new(cert, clients);
+            let mut connection = LanMouseConnection::new(cert, clients, Peers::default());
 
             // `left` again once `right` is connected as well
             for handle in [left, right, left] {
@@ -475,7 +537,7 @@ mod tests {
             let new_port = start_device(&cert).await;
             let clients = ClientManager::default();
             let removed = add_client(&clients, old_port);
-            let connection = LanMouseConnection::new(cert, clients.clone());
+            let connection = LanMouseConnection::new(cert, clients.clone(), Peers::default());
             enter(&connection, removed).await;
 
             clients.remove_client(removed);

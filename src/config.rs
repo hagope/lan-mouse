@@ -67,6 +67,7 @@ struct ConfigToml {
     port: Option<u16>,
     release_bind: Option<Vec<scancode::Linux>>,
     cert_path: Option<PathBuf>,
+    clipboard_peers: Option<Vec<String>>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
 }
@@ -470,6 +471,16 @@ impl Config {
         &self.config_path
     }
 
+    pub(crate) fn clipboard_peers(&self) -> HashSet<String> {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.clipboard_peers.as_ref())
+            .into_iter()
+            .flatten()
+            .map(|fp| fp.to_ascii_lowercase())
+            .collect()
+    }
+
     /// public key fingerprints authorized for connection
     pub fn authorized_fingerprints(&self) -> HashMap<String, String> {
         self.config_toml
@@ -668,9 +679,9 @@ mod tests {
     }
 
     #[test]
-    fn authorized_fingerprints_ignore_case() {
+    fn input_and_clipboard_fingerprints_are_independent_and_ignore_case() {
         let config_toml =
-            toml::from_str("[authorized_fingerprints]\n\"BC:05:AB:7A\" = \"laptop\"\n").unwrap();
+            toml::from_str("clipboard_peers = [\"AC:01:DE:FA\"]\n[authorized_fingerprints]\n\"BC:05:AB:7A\" = \"laptop\"\n").unwrap();
         let (_tx, watch_rx) = tokio::sync::mpsc::channel(1);
         let config = Config {
             args: Args::parse_from(["lan-mouse"]),
@@ -686,6 +697,10 @@ mod tests {
             watch_rx,
         };
 
+        assert_eq!(
+            config.clipboard_peers(),
+            HashSet::from(["ac:01:de:fa".to_owned()])
+        );
         assert_eq!(
             config.authorized_fingerprints(),
             HashMap::from([("bc:05:ab:7a".to_string(), "laptop".to_string())])

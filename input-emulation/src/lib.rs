@@ -195,7 +195,15 @@ impl InputEmulation {
             return b;
         }
 
+        // Hyprland needs a kernel keyboard for reliable compositor shortcuts.
+        // Respect explicit backend choices and fall back if uinput is unavailable.
+        #[cfg(all(uinput, target_os = "linux"))]
+        let hyprland = std::env::var("XDG_CURRENT_DESKTOP")
+            .is_ok_and(|value| value.split(':').any(|d| d.eq_ignore_ascii_case("Hyprland")));
+
         for backend in [
+            #[cfg(all(uinput, target_os = "linux"))]
+            Backend::Uinput,
             #[cfg(wlroots)]
             Backend::Wlroots,
             #[cfg(libei)]
@@ -210,6 +218,10 @@ impl InputEmulation {
             Backend::MacOs,
             Backend::Dummy,
         ] {
+            #[cfg(all(uinput, target_os = "linux"))]
+            if backend == Backend::Uinput && !hyprland {
+                continue;
+            }
             match Self::with_backend(backend, window_identifier.clone()).await {
                 Ok(b) => {
                     log::info!("using emulation backend: {backend}");
@@ -352,6 +364,45 @@ mod tests {
             .copied()
             .filter(|e| matches!(e, Event::Pointer(PointerEvent::Button { .. })))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn terminate_releases_both_shifts_and_super_and_clears_locks() {
+        use input_event::scancode::Linux::*;
+        let (mut emulation, events) = emulation();
+        emulation.create(0).await;
+        let held = [KeyLeftShift, KeyRightShift, KeyLeftMeta];
+        for key in held {
+            emulation
+                .consume(
+                    Event::Keyboard(KeyboardEvent::Key {
+                        key: key as u32,
+                        state: 1,
+                        time: 0,
+                    }),
+                    0,
+                )
+                .await
+                .unwrap();
+        }
+        emulation.terminate().await;
+        let events = events.lock().unwrap();
+        for key in held {
+            assert!(events.contains(&Event::Keyboard(KeyboardEvent::Key {
+                key: key as u32,
+                state: 0,
+                time: 0,
+            })));
+        }
+        assert_eq!(
+            events.last(),
+            Some(&Event::Keyboard(KeyboardEvent::Modifiers {
+                depressed: 0,
+                latched: 0,
+                locked: 0,
+                group: 0,
+            }))
+        );
     }
 
     #[tokio::test]

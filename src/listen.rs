@@ -23,7 +23,11 @@ use webrtc_dtls::{
 };
 use webrtc_util::{Conn, Error, conn::Listener};
 
-use crate::{connect::recv_datagram, crypto};
+use crate::{
+    clipboard::{Clipboard, Peers, Role},
+    connect::recv_datagram,
+    crypto,
+};
 
 #[derive(Error, Debug)]
 pub enum ListenerCreationError {
@@ -71,6 +75,7 @@ impl LanMouseListener {
         port: u16,
         cert: Certificate,
         authorized_keys: Arc<RwLock<HashMap<String, String>>>,
+        clipboard_peers: Peers,
     ) -> Result<Self, ListenerCreationError> {
         let (listen_tx, listen_rx) = channel();
         let (request_port_change, mut request_port_change_rx) = channel();
@@ -148,8 +153,9 @@ impl LanMouseListener {
                                 let cert = certs.first().expect("cert");
                                 let fingerprint = crypto::generate_fingerprint(cert);
                                 let handle = emulation_handle(&fingerprint);
+                                let clipboard = Clipboard::new(conn.clone(), clipboard_peers.clone(), fingerprint.clone(), Role::Remote);
                                 listen_tx.send(ListenEvent::Accept { addr, handle, fingerprint }).expect("channel closed");
-                                spawn_local(read_loop(conns_clone.clone(), addr, handle, conn, listen_tx.clone()));
+                                spawn_local(read_loop(conns_clone.clone(), addr, handle, conn, clipboard, listen_tx.clone()));
                             },
                             Err(e) => {
                                 if let Error::Std(ref e) = e {
@@ -275,17 +281,21 @@ async fn read_loop(
     addr: SocketAddr,
     handle: EmulationHandle,
     conn: ArcConn,
+    clipboard: Clipboard,
     dtls_tx: Sender<ListenEvent>,
 ) -> Result<(), Error> {
-    while let Ok(buf) = recv_datagram(&*conn).await {
+    while let Ok(buf) = recv_datagram(&*conn, &clipboard).await {
         match buf.try_into() {
-            Ok(event) => dtls_tx
-                .send(ListenEvent::Msg {
-                    event,
-                    addr,
-                    handle,
-                })
-                .expect("channel closed"),
+            Ok(event) => {
+                clipboard.event(event);
+                dtls_tx
+                    .send(ListenEvent::Msg {
+                        event,
+                        addr,
+                        handle,
+                    })
+                    .expect("channel closed");
+            }
             Err(e) => {
                 // Skip the malformed/unknown datagram and keep
                 // listening. Each DTLS recv returns one full

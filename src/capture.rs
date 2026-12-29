@@ -94,6 +94,7 @@ impl Capture {
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
             state: Default::default(),
+            pending_keyboard: Vec::new(),
             window_identifier,
             notify_startup,
         };
@@ -180,6 +181,7 @@ struct CaptureTask {
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
     state: State,
+    pending_keyboard: Vec<KeyboardEvent>,
     window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
     notify_startup: Option<CancellationToken>,
 }
@@ -307,6 +309,16 @@ impl CaptureTask {
                         ProtoEvent::Ack(_) => {
                             if self.active_client.is_some() && self.state != State::Sending {
                                 log::info!("client {handle} acknowledged the connection!");
+                                for key in std::mem::take(&mut self.pending_keyboard) {
+                                    if let Err(e) = self.conn.send(ProtoEvent::Input(Event::Keyboard(key)), handle).await {
+                                        log::warn!("failed to send initial keyboard state: {e}");
+                                        self.release_capture_with(capture, false).await?;
+                                        break;
+                                    }
+                                }
+                                if self.active_client.is_none() {
+                                    continue;
+                                }
                                 self.state = State::Sending;
                                 self.event_tx
                                     .send(ICaptureEvent::ClientEntered(handle))
@@ -387,8 +399,14 @@ impl CaptureTask {
 
         // activated a new client
         if event == CaptureEvent::Begin && Some(handle) != self.active_client {
+            self.pending_keyboard.clear();
             self.state = State::WaitingForAck;
             self.active_client.replace(handle);
+        }
+
+        // Focus events may already be queued when a failed Enter releases capture.
+        if self.active_client != Some(handle) {
+            return Ok(());
         }
 
         let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
@@ -397,7 +415,18 @@ impl CaptureTask {
             CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
             CaptureEvent::Input(e) => match self.state {
                 // connection not acknowledged, repeat `Enter` event
-                State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
+                State::WaitingForAck => {
+                    // Wayland sends held keys and XKB state as soon as we
+                    // gain focus, often before the first network round trip.
+                    if let Event::Keyboard(key) = e {
+                        if self.pending_keyboard.len() >= 64 {
+                            log::warn!("releasing capture: keyboard queue full waiting for peer");
+                            return self.release_capture(capture).await;
+                        }
+                        self.pending_keyboard.push(key);
+                    }
+                    ProtoEvent::Enter(opposite_pos)
+                }
                 State::Sending => ProtoEvent::Input(e),
             },
         };
@@ -425,6 +454,7 @@ impl CaptureTask {
         capture: &mut InputCapture,
         notify_peer: bool,
     ) -> Result<(), CaptureError> {
+        self.pending_keyboard.clear();
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire

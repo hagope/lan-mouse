@@ -44,8 +44,7 @@ Most current desktop environments and operating systems are fully supported, thi
 > [!Important]
 > - **X11** currently only has support for input emulation, i.e. can only be used on the receiving end.
 >
-> - **Sway / wlroots**: Wlroots based compositors without libei support on the receiving end currently do not handle modifier events on the client side.
-> This results in CTRL / SHIFT / ALT / SUPER keys not working with a sending device that is NOT using the `layer-shell` backend
+> - **Wayland** The compositor can reserve shortcuts even while Lan Mouse requests shortcut inhibition. On Hyprland this build prefers `uinput` for incoming input when available. The `wlroots` fallback uses the sender's XKB modifier state when supplied and tracks physical modifiers otherwise.
 >
 > - **Wayfire**: If you are using [Wayfire](https://github.com/WayfireWM/wayfire), make sure to use a recent version (must be newer than October 23rd) and **add `shortcuts-inhibit` to the list of plugins in your wayfire config!**
 > Otherwise input capture will not work.
@@ -444,6 +443,47 @@ port = 4242
 
 Where `left` can be either `left`, `right`, `top` or `bottom`.
 
+### Omarchy keyboard and clipboard setup
+
+See [OMARCHY.md](OMARCHY.md) for the remote agent prompt, build steps, pairing and rollback.
+
+Run this build on each machine. Quit the old application and its daemon first.
+The GUI will reuse an existing daemon, even if it is an older version.
+
+On Omarchy, use `capture_backend = "layer-shell"` for shortcut inhibition.
+Leave `emulation_backend` unset to try `uinput` first on Hyprland, then the
+usual Wayland backends. Check the startup log for the selected backend.
+If Super shortcuts still fail, check [uinput permissions](#uinput-permissions)
+on the receiving machine. Keep the same keyboard options on both machines,
+including Omarchy's Shift+Caps Lock Compose mapping.
+
+Plain-text sharing requires `wl-copy` and `wl-paste` from `wl-clipboard` on both
+Linux Wayland desktops. It is off by default. Copy the fingerprint shown under
+**General** on each machine. Put the other machine's complete fingerprint in
+`clipboard_peers` at the top of each config, before the first table.
+For a controller with two remotes, list both remote fingerprints on the
+controller and only the controller's fingerprint on each remote.
+
+```toml
+capture_backend = "layer-shell"
+clipboard_peers = ["bc:05:ab:7a:a4:de:88:8c:2f:92:ac:bc:b8:49:b8:24:0d:44:b3:e6:a4:ef:d7:0b:6c:69:6d:77:53:0b:14:80"]
+```
+
+Keep the existing clients and input authorizations. Clipboard permission
+does not grant keyboard or mouse control. Restart both daemons after pairing.
+Only add trusted machines, since copied text can include passwords.
+
+When the pointer crosses to a remote, the controller sends its regular clipboard
+over the existing DTLS connection. Changed text comes back on return.
+Transfers are asynchronous and limited to 64 KiB of UTF-8 per direction per
+visit. Empty, non-text and oversized selections leave the destination alone.
+Primary selection, images and files are not shared.
+
+To verify, copy a multiline string, cross the edge and paste. Copy something
+different there, cross back and paste again. Test Super+1, both Shift keys
+together, Caps Lock and Shift+Caps Lock. Check for stuck modifiers after
+returning while holding Shift.
+
 ## Roadmap
 - [x] Graphical frontend (gtk + libadwaita)
 - [x] respect xdg-config-home for config file location.
@@ -458,7 +498,7 @@ Where `left` can be either `left`, `right`, `top` or `bottom`.
 - [ ] X11 Input Capture
 - [ ] Latency measurement and visualization
 - [ ] Bandwidth usage measurement and visualization
-- [ ] Clipboard support
+- [x] Plain-text clipboard sharing on Linux Wayland
 
 
 ## Detailed OS Support
@@ -487,7 +527,7 @@ The following sections detail the emulation and capture backends provided by lan
 - `x11`: Backend for X11 sessions.
 - `windows`: Backend for Windows.
 - `macos`: Backend for MacOS.
-- `uinput`: Creates a virtual keyboard and pointer through the kernel's `/dev/uinput`, which the compositor treats like real hardware, so its own key bindings (e.g. `Super+1` on niri, which does not run bindings for virtual-keyboard protocol input) work for remote input too. Never chosen automatically: enable it with `--emulation-backend uinput` (or `emulation_backend = "uinput"`); built by default (cargo feature `uinput_emulation`). Every client gets its own devices, `lan-mouse keyboard <id>` and `lan-mouse pointer <id>`, where `<id>` is the first 16 hex digits of the client's certificate fingerprint (without colons), so they can be configured separately in the compositor. Needs write access to `/dev/uinput` (see [below](#uinput-permissions)). Tested on niri and Hyprland; any Linux session should work, since the devices sit below the compositor.
+- `uinput`: Creates a virtual keyboard and pointer through the kernel's `/dev/uinput`, which the compositor treats like real hardware, so its own key bindings (e.g. `Super+1` on niri, which does not run bindings for virtual-keyboard protocol input) work for remote input too. Preferred automatically on Linux under Hyprland when accessible. Select it explicitly with `--emulation-backend uinput` (or `emulation_backend = "uinput"`); built by default (cargo feature `uinput_emulation`). Every client gets its own devices, `lan-mouse keyboard <id>` and `lan-mouse pointer <id>`, where `<id>` is the first 16 hex digits of the client's certificate fingerprint (without colons), so they can be configured separately in the compositor. Needs write access to `/dev/uinput` (see [below](#uinput-permissions)). Tested on niri and Hyprland; any Linux session should work, since the devices sit below the compositor.
 
 #### uinput permissions
 

@@ -61,7 +61,7 @@ use wayland_client::{
     },
 };
 
-use input_event::{Event, KeyboardEvent, PointerEvent};
+use input_event::{Event, KeyboardEvent, PointerEvent, scancode::Linux};
 
 use crate::{CaptureError, CaptureEvent};
 
@@ -438,6 +438,18 @@ impl State {
         // hide the cursor
         pointer.set_cursor(serial, None, 0, 0);
 
+        // Request shortcut inhibition before the commit that takes keyboard focus.
+        if let Some(shortcut_inhibit_manager) = &self.globals.shortcut_inhibit_manager {
+            if self.shortcut_inhibitor.is_none() {
+                self.shortcut_inhibitor = Some(shortcut_inhibit_manager.inhibit_shortcuts(
+                    surface,
+                    &self.globals.seat,
+                    qh,
+                    (),
+                ));
+            }
+        }
+
         // capture input
         window
             .layer_surface
@@ -463,18 +475,6 @@ impl State {
                 qh,
                 (),
             ));
-        }
-
-        // capture modifier keys
-        if let Some(shortcut_inhibit_manager) = &self.globals.shortcut_inhibit_manager {
-            if self.shortcut_inhibitor.is_none() {
-                self.shortcut_inhibitor = Some(shortcut_inhibit_manager.inhibit_shortcuts(
-                    surface,
-                    &self.globals.seat,
-                    qh,
-                    (),
-                ));
-            }
         }
     }
 
@@ -706,7 +706,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 if let Some(k) = state.keyboard.take() {
                     k.release();
                 }
-                seat.get_keyboard(qh, ());
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
             }
         }
     }
@@ -813,6 +813,29 @@ impl Dispatch<WlPointer, ()> for State {
     }
 }
 
+// Wayland reports keys already down on focus as a native-endian array,
+// without a matching key-down event. Never replay a letter or toggle a lock.
+fn held_modifiers(keys: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    keys.as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_ne_bytes)
+        .filter(|&key| {
+            matches!(
+                Linux::try_from(key),
+                Ok(Linux::KeyLeftShift
+                    | Linux::KeyRightShift
+                    | Linux::KeyLeftCtrl
+                    | Linux::KeyRightCtrl
+                    | Linux::KeyLeftAlt
+                    | Linux::KeyRightAlt
+                    | Linux::KeyLeftMeta
+                    | Linux::KeyRightMeta)
+            )
+        })
+}
+
 impl Dispatch<WlKeyboard, ()> for State {
     fn event(
         app: &mut Self,
@@ -824,6 +847,20 @@ impl Dispatch<WlKeyboard, ()> for State {
     ) {
         let window = &app.focused;
         match event {
+            wl_keyboard::Event::Enter { surface, keys, .. } => {
+                if let Some(window) = window.as_ref().filter(|w| w.surface == surface) {
+                    for key in held_modifiers(&keys) {
+                        app.pending_events.push_back((
+                            window.pos,
+                            CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                                time: 0,
+                                key,
+                                state: 1,
+                            })),
+                        ));
+                    }
+                }
+            }
             wl_keyboard::Event::Key {
                 serial: _,
                 time,
@@ -1023,3 +1060,20 @@ delegate_noop!(State: ignore wl_buffer::WlBuffer);
 delegate_noop!(State: ignore WlSurface);
 delegate_noop!(State: ignore ZwpKeyboardShortcutsInhibitorV1);
 delegate_noop!(State: ignore ZwpLockedPointerV1);
+
+#[test]
+fn focus_restores_shift_and_super_without_retyping_or_toggling_caps() {
+    let keys: Vec<_> = [
+        Linux::KeyLeftShift,
+        Linux::KeyCapsLock,
+        Linux::KeyA,
+        Linux::KeyRightMeta,
+    ]
+    .into_iter()
+    .flat_map(|key| (key as u32).to_ne_bytes())
+    .collect();
+    assert_eq!(
+        held_modifiers(&keys).collect::<Vec<_>>(),
+        [Linux::KeyLeftShift as u32, Linux::KeyRightMeta as u32]
+    );
+}

@@ -1,6 +1,7 @@
 use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
+    clipboard::Peers,
     config::{Config, ConfigClient},
     connect::LanMouseConnection,
     crypto,
@@ -50,6 +51,7 @@ pub struct Service {
     frontend_listener: AsyncFrontendListener,
     /// authorized public key sha256 fingerprints
     authorized_keys: Arc<RwLock<HashMap<String, String>>>,
+    clipboard_peers: Peers,
     /// (outgoing) client information
     client_manager: ClientManager,
     /// current port
@@ -137,10 +139,20 @@ impl Service {
         let frontend_listener = AsyncFrontendListener::new().await?;
 
         let authorized_keys = Arc::new(RwLock::new(config.authorized_fingerprints()));
+        let clipboard_peers = Peers::new(config.clipboard_peers().into());
         // listener + connection
-        let listener =
-            LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
-        let conn = LanMouseConnection::new(cert.clone(), client_manager.clone());
+        let listener = LanMouseListener::new(
+            config.port(),
+            cert.clone(),
+            authorized_keys.clone(),
+            clipboard_peers.clone(),
+        )
+        .await?;
+        let conn = LanMouseConnection::new(
+            cert.clone(),
+            client_manager.clone(),
+            clipboard_peers.clone(),
+        );
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
@@ -185,6 +197,7 @@ impl Service {
             frontend_listener,
             resolver,
             authorized_keys,
+            clipboard_peers,
             public_key_fingerprint,
             client_manager,
             frontend_event_pending: Default::default(),
@@ -362,6 +375,7 @@ impl Service {
         }
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
+        self.clipboard_peers.replace(self.config.clipboard_peers());
         let authorized_keys = self.config.authorized_fingerprints();
         self.authorized_keys
             .write()

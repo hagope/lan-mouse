@@ -8,8 +8,8 @@
 //! replay events to readers that open a device later, so recreating them on every
 //! entry would lose input until the compositor has picked them up.
 //!
-//! Needs write access to `/dev/uinput` (see the udev rule in the README). Chosen
-//! explicitly (`--emulation-backend uinput`), never by default.
+//! Needs write access to `/dev/uinput` (see the udev rule in the README). Preferred
+//! on Hyprland or selected explicitly with `--emulation-backend uinput`.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;

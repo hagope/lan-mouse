@@ -192,7 +192,7 @@ impl State {
         let vinput = VirtualInput {
             pointer,
             keyboard,
-            modifiers: Arc::new(Mutex::new(XMods::empty())),
+            modifiers: Modifiers::default(),
         };
 
         self.input_for_client.insert(client, vinput);
@@ -227,8 +227,8 @@ impl Emulation for WlrootsEmulation {
         event: Event,
         handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
-        let state = lock(&self.state);
-        if let Some(virtual_input) = state.input_for_client.get(&handle) {
+        let mut state = lock(&self.state);
+        if let Some(virtual_input) = state.input_for_client.get_mut(&handle) {
             if self.last_flush_failed {
                 match self.conn.flush() {
                     Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -278,22 +278,21 @@ impl Emulation for WlrootsEmulation {
 struct VirtualInput {
     pointer: Vp,
     keyboard: Vk,
-    modifiers: Arc<Mutex<XMods>>,
+    modifiers: Modifiers,
 }
 
 impl VirtualInput {
     fn set_keymap(&self, keymap: &Keymap) {
         keymap.apply(&self.keyboard);
-        // a new keymap may reset the modifiers
-        if let Ok(mods) = self.modifiers.lock() {
-            if !mods.is_empty() {
-                self.keyboard
-                    .modifiers(mods.mask_pressed().bits(), 0, mods.mask_locks().bits(), 0);
-            }
-        }
+        self.apply_modifiers();
     }
 
-    fn consume_event(&self, event: Event) -> Result<(), ()> {
+    fn apply_modifiers(&self) {
+        let [depressed, latched, locked, group] = self.modifiers.masks();
+        self.keyboard.modifiers(depressed, latched, locked, group);
+    }
+
+    fn consume_event(&mut self, event: Event) -> Result<(), ()> {
         // the peer's timestamps use its own clock and unit (libei sends microseconds,
         // windows and macos send 0); clients compare them to detect double clicks
         let now: u32 = SystemTime::now()
@@ -325,35 +324,14 @@ impl VirtualInput {
                 }
                 self.pointer.frame();
             }
-            Event::Keyboard(e) => match e {
-                KeyboardEvent::Key { key, state, .. } => {
+            Event::Keyboard(e) => {
+                if let KeyboardEvent::Key { key, state, .. } = e {
                     self.keyboard.key(now, key, state as u32);
-                    if let Ok(mut mods) = self.modifiers.lock() {
-                        if mods.update_by_key_event(key, state) {
-                            log::trace!("Key triggers modifier change: {mods:?}");
-                            self.keyboard.modifiers(
-                                mods.mask_pressed().bits(),
-                                0,
-                                mods.mask_locks().bits(),
-                                0,
-                            );
-                        }
-                    }
                 }
-                KeyboardEvent::Modifiers {
-                    depressed: mods_depressed,
-                    latched: mods_latched,
-                    locked: mods_locked,
-                    group,
-                } => {
-                    // Synchronize internal modifier state, assuming server is authoritative
-                    if let Ok(mut mods) = self.modifiers.lock() {
-                        mods.update_by_mods_event(e);
-                    }
-                    self.keyboard
-                        .modifiers(mods_depressed, mods_latched, mods_locked, group);
+                if self.modifiers.update(e) {
+                    self.apply_modifiers();
                 }
-            },
+            }
         }
         Ok(())
     }
@@ -439,57 +417,108 @@ bitflags! {
     }
 }
 
-impl XMods {
-    fn update_by_mods_event(&mut self, evt: KeyboardEvent) {
-        if let KeyboardEvent::Modifiers {
-            depressed, locked, ..
-        } = evt
-        {
-            *self = XMods::from_bits_truncate(depressed) | XMods::from_bits_truncate(locked);
+#[derive(Default)]
+struct Modifiers {
+    // Once a peer sends XKB state it is authoritative for this keyboard.
+    // Inferring locks from key-up as well toggles Caps twice and breaks Compose.
+    xkb: Option<[u32; 4]>,
+    left: XMods,
+    right: XMods,
+    locked: XMods,
+}
+
+impl Modifiers {
+    fn masks(&self) -> [u32; 4] {
+        self.xkb
+            .unwrap_or([(self.left | self.right).bits(), 0, self.locked.bits(), 0])
+    }
+
+    fn update(&mut self, event: KeyboardEvent) -> bool {
+        use scancode::Linux::*;
+        let (key, state) = match event {
+            KeyboardEvent::Modifiers {
+                depressed,
+                latched,
+                locked,
+                group,
+            } => {
+                self.xkb = Some([depressed, latched, locked, group]);
+                return true;
+            }
+            KeyboardEvent::Key { key, state, .. } if self.xkb.is_none() => (key, state),
+            _ => return false,
+        };
+        // Key-only peers still need modifiers synthesized. Duplicate key
+        // transitions have already been filtered by InputEmulation.
+        let Ok(key) = scancode::Linux::try_from(key) else {
+            return false;
+        };
+        match key {
+            KeyLeftShift => self.left.set(XMods::ShiftMask, state != 0),
+            KeyRightShift => self.right.set(XMods::ShiftMask, state != 0),
+            KeyLeftCtrl => self.left.set(XMods::ControlMask, state != 0),
+            KeyRightCtrl => self.right.set(XMods::ControlMask, state != 0),
+            KeyLeftAlt => self.left.set(XMods::Mod1Mask, state != 0),
+            KeyRightAlt => self.right.set(XMods::Mod1Mask, state != 0),
+            KeyLeftMeta => self.left.set(XMods::Mod4Mask, state != 0),
+            KeyRightMeta => self.right.set(XMods::Mod4Mask, state != 0),
+            KeyCapsLock if state == 1 => self.locked.toggle(XMods::LockMask),
+            KeyNumLock if state == 1 => self.locked.toggle(XMods::Mod2Mask),
+            KeyScrollLock if state == 1 => self.locked.toggle(XMods::Mod3Mask),
+            _ => return false,
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scancode::Linux::*;
+
+    fn key(key: scancode::Linux, state: u8) -> KeyboardEvent {
+        KeyboardEvent::Key {
+            time: 0,
+            key: key as u32,
+            state,
         }
     }
 
-    fn update_by_key_event(&mut self, key: u32, state: u8) -> bool {
-        if let Ok(key) = scancode::Linux::try_from(key) {
-            log::trace!("Attempting to process modifier from: {key:#?}");
-            let pressed_mask = match key {
-                scancode::Linux::KeyLeftShift | scancode::Linux::KeyRightShift => XMods::ShiftMask,
-                scancode::Linux::KeyLeftCtrl | scancode::Linux::KeyRightCtrl => XMods::ControlMask,
-                scancode::Linux::KeyLeftAlt | scancode::Linux::KeyRightAlt => XMods::Mod1Mask,
-                scancode::Linux::KeyLeftMeta | scancode::Linux::KeyRightMeta => XMods::Mod4Mask,
-                _ => XMods::empty(),
-            };
+    #[test]
+    fn xkb_masks_survive_caps_release_and_shift_caps_compose() {
+        let mut mods = Modifiers::default();
+        mods.update(key(KeyCapsLock, 1));
+        mods.update(KeyboardEvent::Modifiers {
+            depressed: 1,
+            latched: 128,
+            locked: 2,
+            group: 1,
+        });
+        assert!(!mods.update(key(KeyCapsLock, 0)));
+        assert!(!mods.update(key(KeyCapsLock, 1)));
+        assert!(!mods.update(key(KeyCapsLock, 0)));
+        assert_eq!(mods.masks(), [1, 128, 2, 1]);
+        mods.update(KeyboardEvent::Modifiers {
+            depressed: 0,
+            latched: 0,
+            locked: 0,
+            group: 0,
+        });
+        assert_eq!(mods.masks(), [0; 4]);
+    }
 
-            let locked_mask = match key {
-                scancode::Linux::KeyCapsLock => XMods::LockMask,
-                scancode::Linux::KeyNumLock => XMods::Mod2Mask,
-                scancode::Linux::KeyScrollLock => XMods::Mod3Mask,
-                _ => XMods::empty(),
-            };
-
-            // unchanged
-            if pressed_mask.is_empty() && locked_mask.is_empty() {
-                log::trace!("{key:#?} is not a modifier key");
-                return false;
-            }
-            match state {
-                1 => self.insert(pressed_mask),
-                _ => {
-                    self.remove(pressed_mask);
-                    self.toggle(locked_mask);
-                }
-            }
-            true
-        } else {
-            false
+    #[test]
+    fn key_only_peers_can_overlap_shifts_and_toggle_caps_once() {
+        let mut mods = Modifiers::default();
+        for k in [KeyLeftShift, KeyRightShift, KeyLeftMeta, KeyCapsLock] {
+            mods.update(key(k, 1));
         }
-    }
-
-    fn mask_locks(&self) -> XMods {
-        *self & (XMods::LockMask | XMods::Mod2Mask | XMods::Mod3Mask)
-    }
-
-    fn mask_pressed(&self) -> XMods {
-        *self & (XMods::ShiftMask | XMods::ControlMask | XMods::Mod1Mask | XMods::Mod4Mask)
+        mods.update(key(KeyCapsLock, 0));
+        mods.update(key(KeyLeftShift, 0));
+        assert_eq!(mods.masks(), [65, 0, 2, 0]);
+        mods.update(key(KeyRightShift, 0));
+        mods.update(key(KeyLeftMeta, 0));
+        mods.update(key(KeyCapsLock, 1));
+        assert_eq!(mods.masks(), [0; 4]);
     }
 }
