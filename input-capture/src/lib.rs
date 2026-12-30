@@ -181,6 +181,12 @@ impl InputCapture {
         Ok(())
     }
 
+    /// Show or dismiss a temporary, non-interactive screen border on
+    /// backends that support it. Repeated requests do not extend a flash.
+    pub fn set_entry_flash(&mut self, visible: bool) {
+        self.capture.set_entry_flash(visible);
+    }
+
     /// release mouse
     pub async fn release(&mut self) -> Result<(), CaptureError> {
         self.active.take();
@@ -313,6 +319,8 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
     /// destroy the client with the given id, if it exists
     async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError>;
+
+    fn set_entry_flash(&mut self, _visible: bool) {}
 
     /// release mouse
     async fn release(&mut self) -> Result<(), CaptureError>;

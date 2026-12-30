@@ -400,6 +400,7 @@ impl Service {
                 pos,
                 fingerprint,
             } => {
+                self.capture.set_entry_flash(true);
                 // check if already registered
                 if !self.incoming_conns.contains(&addr) {
                     self.add_incoming(addr, pos, fingerprint.clone());
@@ -412,6 +413,7 @@ impl Service {
                     self.update_incoming(addr, pos, fingerprint);
                 }
             }
+            EmulationEvent::Left => self.capture.set_entry_flash(false),
             EmulationEvent::Disconnected { addr } => {
                 if let Some(addr) = self.remove_incoming(addr) {
                     self.notify_frontend(FrontendEvent::IncomingDisconnected(addr));
@@ -486,6 +488,7 @@ impl Service {
                 self.spawn_hook_command(handle, HookKind::Enter);
             }
             ICaptureEvent::ClientLeft(handle) => {
+                self.capture.set_entry_flash(true);
                 log::info!("leaving client {handle} ...");
                 self.spawn_hook_command(handle, HookKind::Leave);
             }

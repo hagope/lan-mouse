@@ -1,9 +1,12 @@
+mod flash;
+
 use async_trait::async_trait;
 use futures_core::Stream;
 use std::{
     collections::{HashSet, VecDeque},
     env,
     fmt::{self, Display},
+    future::Future,
     io::{self, ErrorKind},
     os::fd::{AsFd, RawFd},
     pin::Pin,
@@ -121,6 +124,7 @@ struct State {
     rel_pointer: Option<ZwpRelativePointerV1>,
     shortcut_inhibitor: Option<ZwpKeyboardShortcutsInhibitorV1>,
     active_windows: Vec<Arc<Window>>,
+    flash: Option<flash::Flash>,
     focused: Option<Arc<Window>>,
     global_list: GlobalList,
     globals: Globals,
@@ -330,6 +334,7 @@ impl LayerShellInputCapture {
             rel_pointer: None,
             shortcut_inhibitor: None,
             active_windows: Vec::new(),
+            flash: None,
             focused: None,
             qh,
             read_guard: None,
@@ -434,6 +439,8 @@ impl State {
         qh: &QueueHandle<State>,
     ) {
         let window = self.focused.as_ref().unwrap();
+
+        self.flash = None;
 
         // hide the cursor
         pointer.set_cursor(serial, None, 0, 0);
@@ -624,6 +631,17 @@ impl Capture for LayerShellInputCapture {
         Ok(inner.flush_events()?)
     }
 
+    fn set_entry_flash(&mut self, visible: bool) {
+        let inner = self.0.get_mut();
+        if inner.state.flash.is_some() == visible {
+            return;
+        }
+        inner.state.flash = visible.then(|| flash::Flash::new(&inner.state));
+        if let Err(e) = inner.flush_events() {
+            log::warn!("failed to update entry border: {e}");
+        }
+    }
+
     async fn release(&mut self) -> Result<(), CaptureError> {
         log::debug!("releasing pointer");
         let inner = self.0.get_mut();
@@ -640,6 +658,12 @@ impl Stream for LayerShellInputCapture {
     type Item = Result<(Position, CaptureEvent), CaptureError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // Poll the timer even if the mouse stays still after crossing.
+        if let Some(flash) = &mut self.0.get_mut().state.flash {
+            if flash.expiry.as_mut().poll(cx).is_ready() {
+                self.set_entry_flash(false);
+            }
+        }
         if let Some(event) = self.0.get_mut().state.pending_events.pop_front() {
             return Poll::Ready(Some(Ok(event)));
         }

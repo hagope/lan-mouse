@@ -2,6 +2,20 @@
 
 Use branch `omarchy/keyboard-clipboard` of [hagope/lan-mouse](https://github.com/hagope/lan-mouse/tree/omarchy/keyboard-clipboard) on both ends. The **controller** has the physical keyboard. A **remote** receives its input. Run the steps below as the desktop user on each machine.
 
+## Update an existing installation for the entry flash
+
+On each machine that should flash, update the `omarchy/keyboard-clipboard` branch
+with `git pull --ff-only` and run the build in step 2 below. Check the executable
+path in `systemctl --user cat lan-mouse.service` and any drop-ins. Replace the
+existing user binary at that path, which may be `~/.local/bin/lan-mouse` or
+`~/.local/bin/lan-mouse-omarchy`. Preserve the config, certificate and startup
+settings. Restart the user service and confirm the running daemon uses
+`layer-shell` capture. No new pairing is necessary.
+
+Cross to the remote and back. Only the destination should show a bright cyan
+border, which disappears in about half a second even if the mouse stays still.
+The daemon draws it with the GUI closed.
+
 ## Prompt for a remote machine agent
 
 Replace the placeholder with the controller's full public fingerprint. You can use the same prompt on each remote.
@@ -22,7 +36,7 @@ Replace the placeholder with the controller's full public fingerprint. You can u
 
    A missing service or process is fine. On Omarchy, common dependencies are `base-devel`, a current stable Rust toolchain, `gtk4`, `libadwaita`, `libx11`, `libxtst` and `wl-clipboard`. Install missing dependencies using the machine's usual package manager. Both clipboard utilities must be available to the daemon.
 
-2. From the repository root, build with the lockfile and verify the version. The expected version is `0.12.0-omarchy.1`.
+2. From the repository root, build with the lockfile and verify the version. The expected version is `0.12.0-omarchy.2`.
 
    ```sh
    cargo build --locked --release -p lan-mouse

@@ -63,6 +63,7 @@ pub(crate) enum CaptureType {
 enum CaptureRequest {
     /// capture must release the mouse
     Release,
+    SetEntryFlash(bool),
     /// add a capture client
     Create(CaptureHandle, Position, CaptureType),
     /// destory a capture client
@@ -137,6 +138,10 @@ impl Capture {
         self.request_tx
             .send(CaptureRequest::Destroy(handle))
             .expect("channel closed");
+    }
+
+    pub(crate) fn set_entry_flash(&self, visible: bool) {
+        let _ = self.request_tx.send(CaptureRequest::SetEntryFlash(visible));
     }
 
     pub(crate) fn release(&self) {
@@ -234,7 +239,7 @@ impl CaptureTask {
                         CaptureRequest::Reenable => break,
                         CaptureRequest::Create(h, p, t) => self.add_capture(h, p, t),
                         CaptureRequest::Destroy(h) => self.remove_capture(h),
-                        CaptureRequest::Release => { /* nothing to do */ }
+                        CaptureRequest::Release | CaptureRequest::SetEntryFlash(_) => { /* nothing to do */ }
                         CaptureRequest::SetReleaseBind(bind) => {
                             self.release_bind.borrow_mut().clone_from(&bind);
                         }
@@ -338,6 +343,7 @@ impl CaptureTask {
                 e = self.request_rx.recv() => match e.expect("channel closed") {
                     CaptureRequest::Reenable => { /* already active */ },
                     CaptureRequest::Release => self.release_capture(capture).await?,
+                    CaptureRequest::SetEntryFlash(visible) => capture.set_entry_flash(visible),
                     CaptureRequest::Create(h, p, t) => {
                         self.add_capture(h, p, t);
                         capture.create(h, p).await?;
