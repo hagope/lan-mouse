@@ -36,7 +36,7 @@ Replace the placeholder with the controller's full public fingerprint. You can u
 
    A missing service or process is fine. On Omarchy, common dependencies are `base-devel`, a current stable Rust toolchain, `gtk4`, `libadwaita`, `libx11`, `libxtst` and `wl-clipboard`. Install missing dependencies using the machine's usual package manager. Both clipboard utilities must be available to the daemon.
 
-2. From the repository root, build with the lockfile and verify the version. The expected version is `0.12.0-omarchy.2`.
+2. From the repository root, build with the lockfile and verify the version. The expected version is `0.12.0-omarchy.3`.
 
    ```sh
    cargo build --locked --release -p lan-mouse

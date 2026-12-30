@@ -451,7 +451,7 @@ Run this build on each machine. Quit the old application and its daemon first.
 The GUI will reuse an existing daemon, even if it is an older version.
 
 On Omarchy, use `capture_backend = "layer-shell"` for shortcut inhibition.
-This backend flashes a bright cyan border for 480 ms on the active display
+This backend flashes a 4-pixel cyan border for 480 ms on the active display
 when the pointer arrives or returns. The border lets clicks pass through
 and does not take keyboard focus. Install the updated daemon on each machine
 where you want the border to appear.

@@ -9,10 +9,7 @@ use tokio::time::{Sleep, sleep};
 const DURATION: Duration = Duration::from_millis(480);
 // Premultiplied ARGB, from the outer edge inward. A dark inside edge
 // keeps the cyan visible even over a white window.
-const COLORS: [u32; 12] = [
-    0xff00d6ff, 0xff00eeff, 0xff00eeff, 0xffdfffff, 0xffdfffff, 0xff00eeff, 0xff00eeff, 0xff00d6ff,
-    0xff009cce, 0xe000375a, 0x80002a40, 0x40001420,
-];
+const COLORS: [u32; 4] = [0xff00eeff, 0xff00eeff, 0xffdfffff, 0xb000375a];
 const WIDTH: u32 = COLORS.len() as u32;
 
 pub(super) struct Flash {
