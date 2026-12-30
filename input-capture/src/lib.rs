@@ -181,6 +181,12 @@ impl InputCapture {
         Ok(())
     }
 
+    /// Highlight the display within this many logical pixels of an edge
+    /// on supported desktops. Zero disables proximity highlighting.
+    pub fn set_edge_highlight_px(&mut self, px: u32) {
+        self.capture.set_edge_highlight_px(px);
+    }
+
     /// Show or dismiss a temporary, non-interactive screen border on
     /// backends that support it. Repeated requests do not extend a flash.
     pub fn set_entry_flash(&mut self, visible: bool) {
@@ -319,6 +325,8 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
     /// destroy the client with the given id, if it exists
     async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError>;
+
+    fn set_edge_highlight_px(&mut self, _px: u32) {}
 
     fn set_entry_flash(&mut self, _visible: bool) {}
 

@@ -1,4 +1,5 @@
 mod flash;
+mod hyprland;
 
 use async_trait::async_trait;
 use futures_core::Stream;
@@ -6,7 +7,6 @@ use std::{
     collections::{HashSet, VecDeque},
     env,
     fmt::{self, Display},
-    future::Future,
     io::{self, ErrorKind},
     os::fd::{AsFd, RawFd},
     pin::Pin,
@@ -124,7 +124,7 @@ struct State {
     rel_pointer: Option<ZwpRelativePointerV1>,
     shortcut_inhibitor: Option<ZwpKeyboardShortcutsInhibitorV1>,
     active_windows: Vec<Arc<Window>>,
-    flash: Option<flash::Flash>,
+    highlight: flash::Highlight,
     focused: Option<Arc<Window>>,
     global_list: GlobalList,
     globals: Globals,
@@ -334,7 +334,7 @@ impl LayerShellInputCapture {
             rel_pointer: None,
             shortcut_inhibitor: None,
             active_windows: Vec::new(),
-            flash: None,
+            highlight: Default::default(),
             focused: None,
             qh,
             read_guard: None,
@@ -440,7 +440,7 @@ impl State {
     ) {
         let window = self.focused.as_ref().unwrap();
 
-        self.flash = None;
+        self.highlight.suspend();
 
         // hide the cursor
         pointer.set_cursor(serial, None, 0, 0);
@@ -502,6 +502,8 @@ impl State {
         if let Some(pointer_lock) = &self.pointer_lock {
             pointer_lock.destroy();
             self.pointer_lock = None;
+            // Resume even if the remote was unreachable and never sent an Ack.
+            self.highlight.track();
         }
 
         // destroy relative input
@@ -631,14 +633,19 @@ impl Capture for LayerShellInputCapture {
         Ok(inner.flush_events()?)
     }
 
+    fn set_edge_highlight_px(&mut self, px: u32) {
+        self.0.get_mut().state.highlight.set_distance(px);
+    }
+
     fn set_entry_flash(&mut self, visible: bool) {
         let inner = self.0.get_mut();
-        if inner.state.flash.is_some() == visible {
-            return;
-        }
-        inner.state.flash = visible.then(|| flash::Flash::new(&inner.state));
-        if let Err(e) = inner.flush_events() {
-            log::warn!("failed to update entry border: {e}");
+        if visible {
+            inner.state.highlight.enter();
+        } else {
+            inner.state.highlight.leave();
+            if let Err(e) = inner.flush_events() {
+                log::warn!("failed to dismiss entry border: {e}");
+            }
         }
     }
 
@@ -658,10 +665,10 @@ impl Stream for LayerShellInputCapture {
     type Item = Result<(Position, CaptureEvent), CaptureError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // Poll the timer even if the mouse stays still after crossing.
-        if let Some(flash) = &mut self.0.get_mut().state.flash {
-            if flash.expiry.as_mut().poll(cx).is_ready() {
-                self.set_entry_flash(false);
+        let inner = self.0.get_mut();
+        if inner.state.poll_highlight(cx) {
+            if let Err(e) = inner.flush_events() {
+                log::warn!("failed to update entry border: {e}");
             }
         }
         if let Some(event) = self.0.get_mut().state.pending_events.pop_front() {

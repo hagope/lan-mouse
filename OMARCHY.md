@@ -13,8 +13,14 @@ settings. Restart the user service and confirm the running daemon uses
 `layer-shell` capture. No new pairing is necessary.
 
 Cross to the remote and back. Only the destination should show a bright cyan
-border, which disappears in about half a second even if the mouse stays still.
-The daemon draws it with the GUI closed.
+4-pixel border. On Hyprland, pause within 32 logical pixels of any edge and
+check that the border stays lit. Move toward the center and check that it
+clears once the 480 ms entry flash has ended. Approach an edge again to
+relight it. The daemon draws it with the GUI closed.
+
+To adjust the distance, put `edge_highlight_px = 32` above any tables in
+`config.toml` on that machine. Zero keeps only the timed entry flash.
+Existing installations use 32 automatically.
 
 ## Prompt for a remote machine agent
 
@@ -36,7 +42,7 @@ Replace the placeholder with the controller's full public fingerprint. You can u
 
    A missing service or process is fine. On Omarchy, common dependencies are `base-devel`, a current stable Rust toolchain, `gtk4`, `libadwaita`, `libx11`, `libxtst` and `wl-clipboard`. Install missing dependencies using the machine's usual package manager. Both clipboard utilities must be available to the daemon.
 
-2. From the repository root, build with the lockfile and verify the version. The expected version is `0.12.0-omarchy.3`.
+2. From the repository root, build with the lockfile and verify the version. The expected version is `0.12.0-omarchy.4`.
 
    ```sh
    cargo build --locked --release -p lan-mouse

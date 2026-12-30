@@ -175,6 +175,7 @@ impl Service {
             capture_backend,
             conn,
             config.release_bind(),
+            config.edge_highlight_px(),
             Arc::clone(&capture_window_id),
             notify_window_id.clone(),
         );
@@ -375,6 +376,8 @@ impl Service {
         }
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
+        self.capture
+            .set_edge_highlight_px(self.config.edge_highlight_px());
         self.clipboard_peers.replace(self.config.clipboard_peers());
         let authorized_keys = self.config.authorized_fingerprints();
         self.authorized_keys

@@ -68,6 +68,7 @@ struct ConfigToml {
     release_bind: Option<Vec<scancode::Linux>>,
     cert_path: Option<PathBuf>,
     clipboard_peers: Option<Vec<String>>,
+    edge_highlight_px: Option<u32>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
 }
@@ -471,6 +472,13 @@ impl Config {
         &self.config_path
     }
 
+    pub(crate) fn edge_highlight_px(&self) -> u32 {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.edge_highlight_px)
+            .unwrap_or(32)
+    }
+
     pub(crate) fn clipboard_peers(&self) -> HashSet<String> {
         self.config_toml
             .as_ref()
@@ -647,7 +655,7 @@ mod tests {
         let config_path = dir.join(CONFIG_FILE_NAME);
         let new_path = dir.join("config.toml.new");
         fs::write(&config_path, "port = 4242\n").unwrap();
-        fs::write(&new_path, "port = 4243\n").unwrap();
+        fs::write(&new_path, "port = 4243\nedge_highlight_px = 0\n").unwrap();
 
         let (tx, watch_rx) = tokio::sync::mpsc::channel(16);
         let watcher = RecommendedWatcher::new(
@@ -668,6 +676,7 @@ mod tests {
         };
         config.watch().unwrap();
 
+        assert_eq!(config.edge_highlight_px(), 32);
         fs::rename(&new_path, &config_path).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), config.changed())
             .await
@@ -675,6 +684,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(config.port(), 4243);
+        assert_eq!(config.edge_highlight_px(), 0);
         fs::remove_dir_all(&dir).unwrap();
     }
 

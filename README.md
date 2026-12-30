@@ -452,9 +452,13 @@ The GUI will reuse an existing daemon, even if it is an older version.
 
 On Omarchy, use `capture_backend = "layer-shell"` for shortcut inhibition.
 This backend flashes a 4-pixel cyan border for 480 ms on the active display
-when the pointer arrives or returns. The border lets clicks pass through
-and does not take keyboard focus. Install the updated daemon on each machine
-where you want the border to appear.
+when the pointer arrives or returns. On Hyprland it also stays lit while the
+pointer is within 32 logical pixels of any edge. Set `edge_highlight_px = 32`
+at the top level of `config.toml` to adjust this distance. Set it to `0` for
+the entry flash alone. The daemon reads the cursor position locally through
+Hyprland IPC and falls back to the timed flash if IPC is unavailable.
+The border lets clicks pass through and does not take keyboard focus.
+Install the updated daemon on each machine where you want the border to appear.
 Leave `emulation_backend` unset to try `uinput` first on Hyprland, then the
 usual Wayland backends. Check the startup log for the selected backend.
 If Super shortcuts still fail, check [uinput permissions](#uinput-permissions)

@@ -64,6 +64,7 @@ enum CaptureRequest {
     /// capture must release the mouse
     Release,
     SetEntryFlash(bool),
+    SetEdgeHighlightPx(u32),
     /// add a capture client
     Create(CaptureHandle, Position, CaptureType),
     /// destory a capture client
@@ -79,6 +80,7 @@ impl Capture {
         backend: Option<input_capture::Backend>,
         conn: LanMouseConnection,
         release_bind: Vec<scancode::Linux>,
+        edge_highlight_px: u32,
         window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
         notify_startup: Option<CancellationToken>,
     ) -> Self {
@@ -87,6 +89,7 @@ impl Capture {
         let cancellation_token = CancellationToken::new();
         let capture_task = CaptureTask {
             active_client: None,
+            edge_highlight_px,
             backend,
             cancellation_token: cancellation_token.clone(),
             captures: Default::default(),
@@ -140,6 +143,10 @@ impl Capture {
             .expect("channel closed");
     }
 
+    pub(crate) fn set_edge_highlight_px(&self, px: u32) {
+        let _ = self.request_tx.send(CaptureRequest::SetEdgeHighlightPx(px));
+    }
+
     pub(crate) fn set_entry_flash(&self, visible: bool) {
         let _ = self.request_tx.send(CaptureRequest::SetEntryFlash(visible));
     }
@@ -177,6 +184,7 @@ macro_rules! debounce {
 }
 
 struct CaptureTask {
+    edge_highlight_px: u32,
     active_client: Option<CaptureHandle>,
     backend: Option<input_capture::Backend>,
     cancellation_token: CancellationToken,
@@ -237,6 +245,7 @@ impl CaptureTask {
                 tokio::select! {
                     r = self.request_rx.recv() => match r.expect("channel closed") {
                         CaptureRequest::Reenable => break,
+                        CaptureRequest::SetEdgeHighlightPx(px) => self.edge_highlight_px = px,
                         CaptureRequest::Create(h, p, t) => self.add_capture(h, p, t),
                         CaptureRequest::Destroy(h) => self.remove_capture(h),
                         CaptureRequest::Release | CaptureRequest::SetEntryFlash(_) => { /* nothing to do */ }
@@ -257,6 +266,7 @@ impl CaptureTask {
             _ = self.cancellation_token.cancelled() => return Ok(()),
         };
 
+        capture.set_edge_highlight_px(self.edge_highlight_px);
         let _capture_guard = DropGuard::new(
             self.event_tx.clone(),
             ICaptureEvent::CaptureEnabled,
@@ -344,6 +354,10 @@ impl CaptureTask {
                     CaptureRequest::Reenable => { /* already active */ },
                     CaptureRequest::Release => self.release_capture(capture).await?,
                     CaptureRequest::SetEntryFlash(visible) => capture.set_entry_flash(visible),
+                    CaptureRequest::SetEdgeHighlightPx(px) => {
+                        self.edge_highlight_px = px;
+                        capture.set_edge_highlight_px(px);
+                    }
                     CaptureRequest::Create(h, p, t) => {
                         self.add_capture(h, p, t);
                         capture.create(h, p).await?;
@@ -393,6 +407,9 @@ impl CaptureTask {
 
         // enter only capture (for incoming connections)
         if self.get_type(handle) == CaptureType::EnterOnly {
+            if event == CaptureEvent::Begin {
+                capture.set_entry_flash(false);
+            }
             // if there is no active outgoing connection at the current capture,
             // we release the capture
             if !self.is_default_capture_at(self.get_pos(handle)) {
