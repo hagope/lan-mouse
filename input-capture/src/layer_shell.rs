@@ -373,11 +373,12 @@ impl LayerShellInputCapture {
     fn delete_client(&mut self, pos: Position) {
         let inner = self.0.get_mut();
         inner.state.active_positions.remove(&pos);
-        // remove all windows corresponding to this client
-        while let Some(i) = inner.state.active_windows.iter().position(|w| w.pos == pos) {
-            inner.state.active_windows.remove(i);
-            inner.state.focused = None;
+        // An unrelated edge can disappear while the pointer is locked.
+        // Losing its focus target would discard motion and prevent release.
+        if inner.state.focused.as_ref().is_some_and(|w| w.pos == pos) {
+            inner.state.ungrab();
         }
+        inner.state.active_windows.retain(|w| w.pos != pos);
     }
 }
 
@@ -486,17 +487,14 @@ impl State {
     }
 
     fn ungrab(&mut self) {
-        // get focused client
-        let window = match self.focused.as_ref() {
-            Some(focused) => focused,
-            None => return,
-        };
-
-        // ungrab surface
-        window
-            .layer_surface
-            .set_keyboard_interactivity(KeyboardInteractivity::None);
-        window.surface.commit();
+        // Late button and axis events must not target a previous session.
+        self.scroll_discrete_pending = false;
+        if let Some(window) = self.focused.take() {
+            window
+                .layer_surface
+                .set_keyboard_interactivity(KeyboardInteractivity::None);
+            window.surface.commit();
+        }
 
         // destroy pointer lock
         if let Some(pointer_lock) = &self.pointer_lock {
@@ -795,7 +793,7 @@ impl Dispatch<WlPointer, ()> for State {
                 button,
                 state,
             } => {
-                let window = app.focused.as_ref().unwrap();
+                let Some(window) = &app.focused else { return };
                 app.pending_events.push_back((
                     window.pos,
                     CaptureEvent::Input(Event::Pointer(PointerEvent::Button {
@@ -806,7 +804,7 @@ impl Dispatch<WlPointer, ()> for State {
                 ));
             }
             wl_pointer::Event::Axis { time, axis, value } => {
-                let window = app.focused.as_ref().unwrap();
+                let Some(window) = &app.focused else { return };
                 if app.scroll_discrete_pending {
                     // each axisvalue120 event is coupled with
                     // a corresponding axis event, which needs to
@@ -824,7 +822,7 @@ impl Dispatch<WlPointer, ()> for State {
                 }
             }
             wl_pointer::Event::AxisValue120 { axis, value120 } => {
-                let window = app.focused.as_ref().unwrap();
+                let Some(window) = &app.focused else { return };
                 app.scroll_discrete_pending = true;
                 app.pending_events.push_back((
                     window.pos,
@@ -1107,4 +1105,48 @@ fn focus_restores_shift_and_super_without_retyping_or_toggling_caps() {
         held_modifiers(&keys).collect::<Vec<_>>(),
         [Linux::KeyLeftShift as u32, Linux::KeyRightMeta as u32]
     );
+}
+
+#[tokio::test]
+#[ignore = "requires a Wayland seat with a pointer and layer-shell"]
+async fn late_click_and_scroll_without_focus_are_ignored() {
+    use futures::StreamExt;
+    use tokio::time::{Duration, timeout};
+    use wl_pointer::{Axis, ButtonState, Event};
+
+    let mut capture = LayerShellInputCapture::new().unwrap();
+    // Pump the real Wayland seat without installing any capture barriers.
+    assert!(
+        timeout(Duration::from_millis(150), capture.next())
+            .await
+            .is_err()
+    );
+    let inner = capture.0.get_mut();
+    let state = &mut inner.state;
+    let pointer = state.pointer.clone().unwrap();
+    let qh = state.qh.clone();
+    let conn =
+        Connection::from_backend(wayland_client::Proxy::backend(&pointer).upgrade().unwrap());
+    assert!(state.focused.is_none());
+    for event in [
+        Event::Button {
+            serial: 1,
+            time: 0,
+            button: 272,
+            state: WEnum::Value(ButtonState::Pressed),
+        },
+        Event::AxisValue120 {
+            axis: WEnum::Value(Axis::VerticalScroll),
+            value120: 120,
+        },
+        Event::Axis {
+            time: 1,
+            axis: WEnum::Value(Axis::VerticalScroll),
+            value: 15.0,
+        },
+    ] {
+        <State as Dispatch<WlPointer, ()>>::event(state, &pointer, event, &(), &conn, &qh);
+    }
+    assert!(state.pending_events.is_empty());
+    assert!(!state.scroll_discrete_pending);
 }

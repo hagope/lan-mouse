@@ -416,7 +416,14 @@ impl Service {
                     self.update_incoming(addr, pos, fingerprint);
                 }
             }
-            EmulationEvent::Left => self.capture.set_entry_flash(false),
+            EmulationEvent::Left { addr } => {
+                if let Some((&handle, _)) =
+                    self.incoming_conn_info.iter().find(|(_, i)| i.addr == addr)
+                {
+                    self.capture.incoming(handle, false);
+                }
+                self.capture.set_entry_flash(false);
+            }
             EmulationEvent::Disconnected { addr } => {
                 if let Some(addr) = self.remove_incoming(addr) {
                     self.notify_frontend(FrontendEvent::IncomingDisconnected(addr));
@@ -553,11 +560,10 @@ impl Service {
     }
 
     fn update_incoming(&mut self, addr: SocketAddr, pos: Position, fingerprint: String) {
-        let incoming = self
+        let (&handle, incoming) = self
             .incoming_conn_info
             .iter_mut()
             .find(|(_, i)| i.addr == addr)
-            .map(|(_, i)| i)
             .expect("no such client");
         let mut changed = false;
         if incoming.fingerprint != fingerprint {
@@ -577,6 +583,8 @@ impl Service {
                 addr,
                 pos,
             });
+        } else {
+            self.capture.incoming(handle, true);
         }
     }
 

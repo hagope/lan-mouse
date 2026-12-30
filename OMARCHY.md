@@ -2,9 +2,9 @@
 
 Use branch `omarchy/keyboard-clipboard` of [hagope/lan-mouse](https://github.com/hagope/lan-mouse/tree/omarchy/keyboard-clipboard) on both ends. The **controller** has the physical keyboard. A **remote** receives its input. Run the steps below as the desktop user on each machine.
 
-## Update an existing installation for the entry flash
+## Update an existing installation
 
-On each machine that should flash, update the `omarchy/keyboard-clipboard` branch
+On the controller and each remote, update the `omarchy/keyboard-clipboard` branch
 with `git pull --ff-only` and run the build in step 2 below. Check the executable
 path in `systemctl --user cat lan-mouse.service` and any drop-ins. Replace the
 existing user binary at that path, which may be `~/.local/bin/lan-mouse` or
@@ -21,6 +21,19 @@ relight it. The daemon draws it with the GUI closed.
 To adjust the distance, put `edge_highlight_px = 32` above any tables in
 `config.toml` on that machine. Zero keeps only the timed entry flash.
 Existing installations use 32 automatically.
+
+## Pointer recovery
+
+Install this build on both sides. If both machines have an outgoing client
+on the same shared edge, returning the pointer takes priority there. Test a
+few round trips, then try starting a session from the other keyboard. On a
+receive-only remote, no outgoing client for the controller is necessary.
+
+To release the local pointer manually, hold **left Ctrl + left Shift + left
+Super + left Alt** together on the sending machine (unless you customized
+`release_bind`). The sender also releases if entry goes unacknowledged for
+1 second or the active peer stops answering heartbeats for 2.5 seconds.
+Leaving the mouse idle on a responsive remote keeps the connection active.
 
 ## Prompt for a remote machine agent
 
@@ -42,7 +55,7 @@ Replace the placeholder with the controller's full public fingerprint. You can u
 
    A missing service or process is fine. On Omarchy, common dependencies are `base-devel`, a current stable Rust toolchain, `gtk4`, `libadwaita`, `libx11`, `libxtst` and `wl-clipboard`. Install missing dependencies using the machine's usual package manager. Both clipboard utilities must be available to the daemon.
 
-2. From the repository root, build with the lockfile and verify the version. The expected version is `0.12.0-omarchy.4`.
+2. From the repository root, build with the lockfile and verify the version. The expected version is `0.12.0-omarchy.5`.
 
    ```sh
    cargo build --locked --release -p lan-mouse

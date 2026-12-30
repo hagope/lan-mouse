@@ -174,6 +174,7 @@ impl LanMouseConnection {
                     Err(e) => {
                         log::warn!("client {handle} failed to send: {e}");
                         disconnect(&self.client_manager, handle, addr, &self.conns).await;
+                        return Err(e.into());
                     }
                 }
                 log::trace!("{event} >->->->->- {addr}");
@@ -352,6 +353,8 @@ async fn receive_loop(
                         client_manager.set_active_addr(handle, Some(addr));
                         client_manager.set_alive(handle, b);
                         ping_response.borrow_mut().insert((handle, addr));
+                        // Capture needs to notice a failed peer even with no local input.
+                        let _ = tx.send((handle, event));
                     }
                     ProtoEvent::Hello { commit } => {
                         client_manager.set_peer_commit(handle, Some(commit));

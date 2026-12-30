@@ -18,6 +18,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::connect::LanMouseConnection;
 
+const ENTER_TIMEOUT: Duration = Duration::from_secs(1);
+// Heartbeats are sent every 500 ms. Allow four missed replies plus jitter.
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(2500);
+
 pub(crate) struct Capture {
     cancellation_token: CancellationToken,
     request_tx: Sender<CaptureRequest>,
@@ -53,9 +57,8 @@ pub(crate) enum ICaptureEvent {
 pub(crate) enum CaptureType {
     /// a normal input capture
     Default,
-    /// A capture only interested in [`CaptureEvent::Begin`] events.
-    /// The capture is released immediately, if there is no
-    /// Default capture at the same position.
+    /// Return edge for an incoming connection. Takes priority over an
+    /// outgoing client on that edge only while the sender controls us.
     EnterOnly,
 }
 
@@ -64,6 +67,7 @@ enum CaptureRequest {
     /// capture must release the mouse
     Release,
     SetEntryFlash(bool),
+    Incoming(CaptureHandle, bool),
     SetEdgeHighlightPx(u32),
     /// add a capture client
     Create(CaptureHandle, Position, CaptureType),
@@ -89,6 +93,7 @@ impl Capture {
         let cancellation_token = CancellationToken::new();
         let capture_task = CaptureTask {
             active_client: None,
+            incoming: None,
             edge_highlight_px,
             backend,
             cancellation_token: cancellation_token.clone(),
@@ -147,6 +152,12 @@ impl Capture {
         let _ = self.request_tx.send(CaptureRequest::SetEdgeHighlightPx(px));
     }
 
+    pub(crate) fn incoming(&self, handle: CaptureHandle, entered: bool) {
+        let _ = self
+            .request_tx
+            .send(CaptureRequest::Incoming(handle, entered));
+    }
+
     pub(crate) fn set_entry_flash(&self, visible: bool) {
         let _ = self.request_tx.send(CaptureRequest::SetEntryFlash(visible));
     }
@@ -184,6 +195,7 @@ macro_rules! debounce {
 }
 
 struct CaptureTask {
+    incoming: Option<CaptureHandle>,
     edge_highlight_px: u32,
     active_client: Option<CaptureHandle>,
     backend: Option<input_capture::Backend>,
@@ -202,10 +214,22 @@ struct CaptureTask {
 impl CaptureTask {
     fn add_capture(&mut self, handle: CaptureHandle, pos: Position, capture_type: CaptureType) {
         self.captures.push((handle, pos, capture_type));
+        if capture_type == CaptureType::EnterOnly {
+            self.incoming = Some(handle);
+        }
     }
 
     fn remove_capture(&mut self, handle: CaptureHandle) {
         self.captures.retain(|&(h, ..)| handle != h);
+        self.set_incoming(handle, false);
+    }
+
+    fn set_incoming(&mut self, handle: CaptureHandle, entered: bool) {
+        if entered {
+            self.incoming = Some(handle);
+        } else if self.incoming == Some(handle) {
+            self.incoming = None;
+        }
     }
 
     fn is_default_capture_at(&self, pos: Position) -> bool {
@@ -220,14 +244,6 @@ impl CaptureTask {
             .find(|(h, ..)| *h == handle)
             .expect("no such capture")
             .1
-    }
-
-    fn get_type(&self, handle: CaptureHandle) -> CaptureType {
-        self.captures
-            .iter()
-            .find(|(h, ..)| *h == handle)
-            .expect("no such capture")
-            .2
     }
 
     async fn run(mut self) {
@@ -245,6 +261,7 @@ impl CaptureTask {
                 tokio::select! {
                     r = self.request_rx.recv() => match r.expect("channel closed") {
                         CaptureRequest::Reenable => break,
+                        CaptureRequest::Incoming(h, entered) => self.set_incoming(h, entered),
                         CaptureRequest::SetEdgeHighlightPx(px) => self.edge_highlight_px = px,
                         CaptureRequest::Create(h, p, t) => self.add_capture(h, p, t),
                         CaptureRequest::Destroy(h) => self.remove_capture(h),
@@ -303,26 +320,42 @@ impl CaptureTask {
         &mut self,
         capture: &mut InputCapture,
     ) -> Result<(), InputCaptureError> {
+        let mut deadline = tokio::time::Instant::now();
         loop {
             tokio::select! {
+                _ = tokio::time::sleep_until(deadline), if self.active_client.is_some() => {
+                    if let Some(handle) = self.active_client {
+                        log::warn!("releasing capture: client {handle} timed out in {:?}", self.state);
+                        self.release_capture_with(capture, self.state == State::WaitingForAck).await?;
+                    }
+                }
                 event = capture.next() => match event {
-                    Some(event) => self.handle_capture_event(capture, event?).await?,
+                    Some(event) => {
+                        let previous = self.active_client;
+                        self.handle_capture_event(capture, event?).await?;
+                        if self.active_client != previous && self.active_client.is_some() {
+                            deadline = tokio::time::Instant::now() + ENTER_TIMEOUT;
+                        }
+                    }
                     None => return Ok(()),
                 },
                 (handle, event) = self.conn.recv() => {
-                    if let Some(active) = self.active_client {
-                        if handle != active {
-                            // we only care about events coming from the client we are currently connected to
-                            // only `Ack` and `Leave` are relevant
-                            continue
-                        }
+                    if self.active_client != Some(handle) {
+                        continue;
                     }
-
                     match event {
-                        // connection acknowlegded => set state to Sending
+                        ProtoEvent::Pong(false) => {
+                            log::warn!("releasing capture: client {handle} disabled emulation");
+                            self.release_capture_with(capture, false).await?;
+                        }
+                        ProtoEvent::Pong(true) if self.state == State::Sending => {
+                            deadline = tokio::time::Instant::now() + HEARTBEAT_TIMEOUT;
+                        }
+                        // connection acknowledged => set state to Sending
                         // (a late `Ack` may arrive after the client was already left)
                         ProtoEvent::Ack(_) => {
-                            if self.active_client.is_some() && self.state != State::Sending {
+                            if self.state != State::Sending {
+                                deadline = tokio::time::Instant::now() + HEARTBEAT_TIMEOUT;
                                 log::info!("client {handle} acknowledged the connection!");
                                 for key in std::mem::take(&mut self.pending_keyboard) {
                                     if let Err(e) = self.conn.send(ProtoEvent::Input(Event::Keyboard(key)), handle).await {
@@ -352,6 +385,7 @@ impl CaptureTask {
                 },
                 e = self.request_rx.recv() => match e.expect("channel closed") {
                     CaptureRequest::Reenable => { /* already active */ },
+                    CaptureRequest::Incoming(h, entered) => self.set_incoming(h, entered),
                     CaptureRequest::Release => self.release_capture(capture).await?,
                     CaptureRequest::SetEntryFlash(visible) => capture.set_entry_flash(visible),
                     CaptureRequest::SetEdgeHighlightPx(px) => {
@@ -399,24 +433,29 @@ impl CaptureTask {
             return self.release_capture(capture).await;
         }
 
+        let Some(&(_, pos, kind)) = self.captures.iter().find(|(h, ..)| *h == handle) else {
+            return Ok(());
+        };
         if event == CaptureEvent::Begin {
-            self.event_tx
-                .send(ICaptureEvent::CaptureBegin(handle))
-                .expect("channel closed");
-        }
-
-        // enter only capture (for incoming connections)
-        if self.get_type(handle) == CaptureType::EnterOnly {
-            if event == CaptureEvent::Begin {
+            // A shared edge produces a Begin for each handle, in registration
+            // order. Return control on the existing connection, never start a
+            // second, reverse capture for the very same crossing.
+            if let Some(incoming) = self.incoming.filter(|&h| self.get_pos(h) == pos) {
+                self.event_tx
+                    .send(ICaptureEvent::CaptureBegin(incoming))
+                    .expect("channel closed");
                 capture.set_entry_flash(false);
+                return self.release_capture(capture).await;
             }
-            // if there is no active outgoing connection at the current capture,
-            // we release the capture
-            if !self.is_default_capture_at(self.get_pos(handle)) {
-                log::info!("releasing capture: no active client at this position");
-                capture.release().await?;
+            if kind == CaptureType::Default {
+                self.event_tx
+                    .send(ICaptureEvent::CaptureBegin(handle))
+                    .expect("channel closed");
+            } else if !self.is_default_capture_at(pos) {
+                return capture.release().await;
             }
-            // we dont care about events from incoming handles except for releasing the capture
+        }
+        if kind == CaptureType::EnterOnly {
             return Ok(());
         }
 
@@ -432,7 +471,7 @@ impl CaptureTask {
             return Ok(());
         }
 
-        let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
+        let opposite_pos = to_proto_pos(pos.opposite());
 
         let event = match event {
             CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
@@ -478,6 +517,9 @@ impl CaptureTask {
         notify_peer: bool,
     ) -> Result<(), CaptureError> {
         self.pending_keyboard.clear();
+        // Always unlock locally before doing any network cleanup.
+        let held = capture.take_pressed_keys();
+        capture.release().await?;
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
@@ -490,8 +532,7 @@ impl CaptureTask {
                     .expect("channel closed");
             }
             if !notify_peer {
-                capture.take_pressed_keys();
-                return capture.release().await;
+                return Ok(());
             }
             // Synthesize key-up events for every key still held in the
             // capture's pressed_keys set BEFORE sending Leave. Without
@@ -503,7 +544,7 @@ impl CaptureTask {
             // then runs every subsequent keystroke through those held
             // mods until its watchdog times out (1+ s) or our Leave
             // arrives — and Leave can be lost over UDP/DTLS.
-            for key in capture.take_pressed_keys() {
+            for key in held {
                 let key_up = ProtoEvent::Input(Event::Keyboard(KeyboardEvent::Key {
                     time: 0,
                     key: key as u32,
@@ -533,7 +574,7 @@ impl CaptureTask {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
         }
-        capture.release().await
+        Ok(())
     }
 }
 
@@ -586,5 +627,79 @@ impl<T> Drop for DropGuard<T> {
         self.tx
             .send(self.on_drop.take().expect("item"))
             .expect("channel closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{client::ClientManager, clipboard::Peers};
+    use webrtc_dtls::crypto::Certificate;
+
+    #[tokio::test]
+    async fn shared_edge_returns_once_then_allows_outgoing_capture() {
+        for incoming_first in [true, false] {
+            tokio::task::LocalSet::new()
+                .run_until(check_shared_edge(incoming_first))
+                .await;
+        }
+    }
+
+    async fn check_shared_edge(incoming_first: bool) {
+        let (event_tx, mut events) = channel();
+        let (_, request_rx) = channel();
+        let mut task = CaptureTask {
+            incoming: None,
+            active_client: None,
+            backend: Some(input_capture::Backend::Dummy),
+            edge_highlight_px: 0,
+            cancellation_token: CancellationToken::new(),
+            captures: vec![],
+            conn: LanMouseConnection::new(
+                Certificate::generate_self_signed(vec!["test".into()]).unwrap(),
+                ClientManager::default(),
+                Peers::default(),
+            ),
+            event_tx,
+            release_bind: Rc::new(RefCell::new(vec![scancode::Linux::KeyLeftCtrl])),
+            request_rx,
+            state: State::default(),
+            pending_keyboard: vec![],
+            window_identifier: Arc::new(Mutex::new(None)),
+            notify_startup: None,
+        };
+        let mut capture = InputCapture::new(task.backend, task.window_identifier.clone())
+            .await
+            .unwrap();
+        let mut edges = [(1, CaptureType::Default), (2, CaptureType::EnterOnly)];
+        if incoming_first {
+            edges.reverse();
+        }
+        for (id, kind) in edges {
+            task.add_capture(id, Position::Left, kind);
+            capture.create(id, Position::Left).await.unwrap();
+        }
+        // Dummy begins at the left edge. Both handles share this one event.
+        let first = capture.next().await.unwrap().unwrap();
+        task.handle_capture_event(&mut capture, first)
+            .await
+            .unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(ICaptureEvent::CaptureBegin(2))
+        ));
+        assert_eq!(task.active_client, None);
+        assert_eq!(capture.active_pos(), None);
+        let next = capture.next().await.unwrap().unwrap();
+        assert_ne!(next.1, CaptureEvent::Begin);
+
+        task.set_incoming(2, false);
+        task.handle_capture_event(&mut capture, (1, CaptureEvent::Begin))
+            .await
+            .unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(ICaptureEvent::CaptureBegin(1))
+        ));
     }
 }

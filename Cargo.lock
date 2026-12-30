@@ -2132,7 +2132,7 @@ dependencies = [
 
 [[package]]
 name = "lan-mouse"
-version = "0.12.0-omarchy.4"
+version = "0.12.0-omarchy.5"
 dependencies = [
  "clap",
  "dtls",

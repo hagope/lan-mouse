@@ -169,6 +169,7 @@ impl InputCapture {
             .expect("no position for this handle");
 
         log::debug!("destroying capture {id} @ {pos}");
+        self.pending.retain(|(handle, _)| *handle != id);
         let remaining = self.position_map.get_mut(&pos).expect("id vector");
         remaining.retain(|&i| i != id);
 
@@ -195,6 +196,9 @@ impl InputCapture {
 
     /// release mouse
     pub async fn release(&mut self) -> Result<(), CaptureError> {
+        // Other handles on this edge may still have a copy of the same
+        // Begin queued. Replaying it after release would grab the pointer again.
+        self.pending.clear();
         self.active.take();
         self.pressed_keys.clear();
         self.capture.release().await
